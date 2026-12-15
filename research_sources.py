@@ -3,13 +3,13 @@
 An article-list result is NOT a verified primary source. It is editorial
 metadata only. No full-page scraping, no copying community predictions,
 no Metaculus dataset downloads, no persistent data collection.
-Request ceiling: one GDELT request and at most six headlines per question.
+At most one request per index and six headlines in the final brief.
 """
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-from email.message import Message
 import json
+import logging
 import re
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
@@ -109,7 +109,8 @@ def parse_articles(payload: object, now: datetime | None = None) -> list[dict[st
     return result
 
 
-def fetch_recent_headlines(query: str, opener=None) -> list[dict[str, str]]:
+def fetch_recent_headlines(query: str, opener=None, *,
+                           now: datetime | None = None) -> list[dict[str, str]]:
     """One bounded request. Failure is handled by caller, never retried."""
     opener = opener or urlopen
     req = Request(
@@ -124,7 +125,7 @@ def fetch_recent_headlines(query: str, opener=None) -> list[dict[str, str]]:
         raw = response.read(MAX_BYTES + 1)
     if len(raw) > MAX_BYTES:
         raise ValueError("News response exceeds size limit")
-    return parse_articles(json.loads(raw.decode("utf-8")))
+    return parse_articles(json.loads(raw.decode("utf-8")), now)
 
 
 def format_news_brief(articles: list[dict[str, str]], asof: datetime | None = None) -> str:
@@ -174,6 +175,8 @@ def fetch_google_news_rss(query: str, opener=None,
         raise ValueError("RSS exceeds size limit")
     root = ET.fromstring(raw)
     current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        raise ValueError("now must contain timezone")
     lower = current - timedelta(days=SEARCH_DAYS)
     seen: set[str] = set()
     result: list[dict[str, str]] = []
@@ -207,18 +210,24 @@ def fetch_google_news_rss(query: str, opener=None,
 
 
 def fetch_news_with_fallback(query: str, gdelt_opener=None,
-                             rss_opener=None) -> list[dict[str, str]]:
+                             rss_opener=None, *, question_text: str | None = None,
+                             now: datetime | None = None) -> list[dict[str, str]]:
     """At most one GDELT request + one RSS request, no retries.
 
-    Source outages or non-matches may yield zero articles; never invent data.
+    With a question, try RSS on an entirely off-topic primary batch too.
+    Return just the selected batch, still unfiltered for caller-side accounting.
     """
     try:
-        primary = fetch_recent_headlines(query, opener=gdelt_opener)
-        if primary:
+        primary = fetch_recent_headlines(query, opener=gdelt_opener, now=now)
+    except Exception as exc:
+        logging.getLogger(__name__).info("GDELT unavailable: %s", type(exc).__name__)
+        primary = []
+    if primary:
+        if question_text is None or filter_relevant_headlines(question_text, primary):
             return primary
-    except Exception:
-        pass
-    return fetch_google_news_rss(query, opener=rss_opener)
+        logging.getLogger(__name__).info("GDELT rejected %d titles before RSS", len(primary))
+    fallback = eu_search_topic(question_text, rss=True) or query
+    return fetch_google_news_rss(fallback, opener=rss_opener, now=now)
 
 
 # Title-level relevance is a conservative screen, not fact verification.
@@ -232,18 +241,35 @@ _EU_MEMBERS = {
     "netherlands": ("netherlands", "dutch", "nederland", "nederlandse"),
     "germany": ("germany", "german", "deutschland", "deutsche"),
 }
-_EXIT_TERMS = (
-    "withdraw", "withdrawing", "withdrawal", "leave", "leaving",
-    "exit", "exiting", "quit", "quitting", "depart", "departure",
-    "secession", "frexit", "italexit", "nexit", "dexit",
-    "austritt", "uscita", "quitter", "sortie", "salir", "salida",
-    "abandona", "abandonar", "uittreden", "vertrek",
+_EXIT_NAMES = {
+    "france": "frexit", "germany": "dexit", "italy": "italexit", "netherlands": "nexit",
+}
+# UK mentions can disambiguate Brexit coverage but are never eligible members.
+_COUNTRY = re.compile(
+    r"\b(?:" + "|".join(
+        f"(?P<{name}>{'|'.join(aliases)})" for name, aliases in _EU_MEMBERS.items()
+    ) + r"|(?P<uk>uk|britain|british|united kingdom))\b",
+    re.IGNORECASE,
 )
-_UNION_TERMS = (
-    "eu", "european union", "european community", "article 50",
-    "treaty on european union", "frexit", "italexit", "nexit", "dexit",
-    "ue", "unione europea", "union européenne",
-    "unión europea", "europäische union", "europese unie",
+_UNION = (r"(?:eu|european\s+union|european\s+community|ue|unione\s+europea|"
+          r"union\s+européenne|unión\s+europea|europäische\s+union|europese\s+unie)")
+# Match phrases rather than unrelated terms. In "leave the EU summit" the
+# object is a summit, so require a clause boundary or modifier after the EU.
+_EXIT_PHRASE = re.compile(
+    rf"""
+    \b(?:leav(?:e|es|ing)|left|withdraw(?:s|al|ing)?|withdrew|exit(?:s|ing)?|
+         quit(?:s|ting)?|depart(?:ure)?|secession|austritt|uscita|quitter|sortie|
+         salir|salida|abandona|abandonar|uittreden|vertrek)\s+
+    (?:(?:from|the|de|la|aus|der|dalla|uit|van)\s+)*(?:l['’])?{_UNION}\b
+    (?=$|[^\w\s-]|\s+(?:in|by|as|at|on|if|and|or|to|over|after|before|without|
+                         amid|next|this|within|soon|again|unless|says|today|tomorrow|
+                         likely|unlikely)\b)
+    | \b{_UNION}[\s-]+(?:exit|withdrawal|departure|austritt)\b
+      (?![\s-]+(?:polls?|system|strategy|from)\b)
+    | \b(?:trigger(?:s|ed|ing)?|(?:invok|activat)(?:e|es|ed|ing))\s+article\s+50\b
+      (?!\s+of\s+(?!(?:the\s+)?(?:eu|european\ union|lisbon|teu|treaty)\b))
+    """,
+    re.IGNORECASE | re.VERBOSE,
 )
 _GENERIC_STOPWORDS = _STOPWORDS | {
     "any", "one", "many", "some", "among", "these", "their", "there",
@@ -265,9 +291,44 @@ def is_eu_withdrawal_question(question_text: str) -> bool:
         return False
     text = question_text.lower()
     has_union = _token_matches(text, ("eu", "european union"))
-    has_exit = _token_matches(text, ("leave", "leaving", "withdraw",
-                                   "withdrawal", "exit", "quitting"))
+    has_exit = _token_matches(text, ("leave", "leaving", "withdraw", "withdrawing",
+                                     "withdrawal", "exit", "exiting", "quit", "quitting"))
     return has_union and has_exit
+
+
+def _named_members(text: str) -> set[str]:
+    return {m.lastgroup for m in _COUNTRY.finditer(text) if m.lastgroup in _EU_MEMBERS}
+
+
+def _member_exit(members: set[str], title: str) -> bool:
+    if not members:
+        return False
+    for name in members & _named_members(title):
+        if name in _EXIT_NAMES and _token_matches(title, (_EXIT_NAMES[name],)):
+            return True
+    # Prefer the explicit actor in "exit by X", then the last country
+    # before the event. Avoid attributing a quoted country's exit to a speaker.
+    for event in _EXIT_PHRASE.finditer(title):
+        before = list(_COUNTRY.finditer(title, 0, event.start()))
+        after = _COUNTRY.search(title, event.end())
+        if after and title[event.end():after.start()].strip() == "by":
+            actor = after
+        elif before:
+            actor = before[-1]
+        else:
+            actor = after
+        if actor and actor.lastgroup in members:
+            return True
+    return False
+
+
+def eu_search_topic(question_text: str | None, *, rss: bool = False) -> str | None:
+    """Use complementary event terms without requiring every country at once."""
+    if not question_text or not is_eu_withdrawal_question(question_text):
+        return None
+    members = _named_members(question_text)
+    prefix = next(iter(members)) + " " if len(members) == 1 else ""
+    return prefix + ("leave eu" if rss else "european union withdrawal")
 
 
 def headline_related_to_question(question_text: str, headline: str) -> bool:
@@ -279,17 +340,12 @@ def headline_related_to_question(question_text: str, headline: str) -> bool:
     """
     if not isinstance(headline, str) or not headline.strip():
         return False
-    question = question_text or ""
+    if not isinstance(question_text, str):
+        return False
+    question = question_text
     title = headline.lower()
     if is_eu_withdrawal_question(question):
-        q = question.lower()
-        named = [aliases for name, aliases in _EU_MEMBERS.items()
-                 if re.search(r"(?<!\w)" + re.escape(name) + r"(?!\w)", q)]
-        if not named:
-            return False
-        return (any(_token_matches(title, aliases) for aliases in named)
-                and _token_matches(title, _EXIT_TERMS)
-                and _token_matches(title, _UNION_TERMS))
+        return _member_exit(_named_members(question), title)
     # Generic questions: do not claim a robust semantic assessment.
     # Demand at least two distinctive question tokens in the headline.
     title_words = set(re.findall(r"[a-z][a-z0-9'-]{3,}", title))
@@ -308,4 +364,4 @@ def filter_relevant_headlines(
     """
     return [row for row in articles
             if headline_related_to_question(question_text,
-                                            str(row.get("headline", "")))]
+                                            row.get("headline", ""))]

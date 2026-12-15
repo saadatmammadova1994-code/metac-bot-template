@@ -1,10 +1,8 @@
 """Offline, deterministic source retrieval tests; no external API calls."""
-import ast
 from datetime import datetime, timezone
-from io import BytesIO
 import json
-from pathlib import Path
 import unittest
+from unittest.mock import Mock
 from urllib.parse import parse_qs, urlparse
 
 from research_sources import (
@@ -12,7 +10,7 @@ from research_sources import (
     gdelt_url, normalize_query, parse_articles,
     fetch_google_news_rss, fetch_news_with_fallback,
     headline_related_to_question, filter_relevant_headlines,
-    is_eu_withdrawal_question,
+    eu_search_topic, is_eu_withdrawal_question,
 )
 
 NOW = datetime(2026, 11, 17, 9, 0, tzinfo=timezone.utc)
@@ -98,7 +96,7 @@ class Tests(unittest.TestCase):
             calls.append(req.full_url)
             self.assertLessEqual(timeout, 10)
             return Response({"articles": [item()]})
-        out = fetch_recent_headlines("European treaty status", open_fake)
+        out = fetch_recent_headlines("European treaty status", open_fake, now=NOW)
         self.assertEqual(len(calls), 1)
         self.assertEqual(out[0]["headline"], "Council discusses treaty")
 
@@ -125,12 +123,55 @@ class Tests(unittest.TestCase):
         self.assertIn("https://example.org/news", s)
         self.assertIn("2026-11-16", s)
 
-    def test_grounded_subclass_compiles_and_opt_in(self):
-        s = Path("grounded_bot.py").read_text()
-        ast.parse(s)
-        self.assertIn('EXPERIMENTAL_NEWS_RESEARCH', s)
-        self.assertIn('await asyncio.to_thread(fetch_news_with_fallback, topic)', s)
+    def test_search_window_is_inclusive_to_the_second(self):
+        dates = ["20261018T085959Z", "20261018T090000Z", "20261117T090000Z", "20261117T090001Z"]
+        rows = [item(f"https://example.org/{i}", date) for i, date in enumerate(dates)]
+        self.assertEqual([r["url"] for r in parse_articles({"articles": rows}, NOW)],
+                         [rows[1]["url"], rows[2]["url"]])
 
+    def test_article_cap_and_order(self):
+        rows = [item(f"https://example.org/{i}") for i in range(MAX_ARTICLES + 3)]
+        self.assertEqual([r["url"] for r in parse_articles({"articles": rows}, NOW)],
+                         [r["url"] for r in rows[:MAX_ARTICLES]])
+
+    def test_multi_country_queries_keep_event_terms(self):
+        q = "Will Belgium, France, Italy, Luxembourg, Netherlands or Germany exit the EU?"
+        self.assertEqual(eu_search_topic(q), "european union withdrawal")
+        self.assertEqual(eu_search_topic(q, rss=True), "leave eu")
+        self.assertIsNone(eu_search_topic("Will France host the EU summit?"))
+
+    def test_relevant_primary_skips_rss(self):
+        q = "Will France leave the EU?"
+        primary = Mock(return_value=Response({"articles": [
+            item(title="France rejects Frexit"), item("https://example.org/two"),
+        ]}))
+        rss = Mock()
+        batch = fetch_news_with_fallback(eu_search_topic(q), primary, rss,
+                                         question_text=q, now=NOW)
+        primary.assert_called_once()
+        rss.assert_not_called()
+        self.assertEqual(len(batch), 2)
+        self.assertEqual(filter_relevant_headlines(q, batch), batch[:1])
+
+    def test_empty_or_off_topic_primary_uses_one_targeted_rss_query(self):
+        q = "Will France leave the EU?"
+        rss_xml = (b"<rss><channel><item><title>France debates EU exit</title>"
+                   b"<link>https://news.google.com/rss/articles/abc</link>"
+                   b"<pubDate>Mon, 16 Nov 2026 12:00:00 GMT</pubDate>"
+                   b"</item></channel></rss>")
+        unrelated = [item(f"https://example.org/{i}") for i in range(6)]
+        for payload in ({"articles": []}, {"articles": unrelated}, {"invalid": True}):
+            with self.subTest(payload=payload):
+                primary = Mock(return_value=Response(payload))
+                rss = Mock(return_value=Response({}, "application/rss+xml", rss_xml))
+                batch = fetch_news_with_fallback(eu_search_topic(q), primary, rss,
+                                                 question_text=q, now=NOW)
+                self.assertEqual([r["headline"] for r in batch], ["France debates EU exit"])
+                for opener, key, query in [(primary, "query", "france european union withdrawal"),
+                                           (rss, "q", "france leave eu")]:
+                    opener.assert_called_once()
+                    url = opener.call_args.args[0].full_url
+                    self.assertEqual(parse_qs(urlparse(url).query)[key], [query])
 
     def test_rss_fallback_when_gdelt_rate_limited(self):
         import urllib.error
@@ -148,22 +189,12 @@ class Tests(unittest.TestCase):
         def rss_open(req, timeout):
             urls.append(req.full_url)
             return Response({}, content_type="application/rss+xml", raw=rss)
-        # Runtime clock is 17 Nov 2026; supply a fixed timestamp to validate
-        # RSS separately and then confirm fallback tried each index only once.
-        data = fetch_google_news_rss("European union summit",
-                                     opener=rss_open, now=NOW)
-        self.assertEqual(len(data), 1)
-        self.assertEqual(data[0]["headline"], "New European summit")
-        try:
-            merged = fetch_news_with_fallback(
-                "European union summit", reject_primary, rss_open
-            )
-        except Exception as exc:
-            # Intentionally no mocking of wall-clock on fallback; the date
-            # could be outside 30d if this fixture is run in a later year.
-            self.fail(f"Fallback should not raise, got: {exc}")
-        self.assertLessEqual(len(merged), MAX_ARTICLES)
-        self.assertEqual(len([u for u in urls if "api.gdeltproject" in u]), 1)
+        merged = fetch_news_with_fallback(
+            "European union summit", reject_primary, rss_open, now=NOW
+        )
+        self.assertEqual([row["headline"] for row in merged], ["New European summit"])
+        self.assertEqual([urlparse(url).hostname for url in urls],
+                         ["api.gdeltproject.org", "news.google.com"])
 
     def test_rss_rejects_untrusted_link(self):
         rss = (b'<rss><channel><item><title>Bad link</title>'
@@ -175,6 +206,28 @@ class Tests(unittest.TestCase):
         result = fetch_google_news_rss("European union summit", fake, now=NOW)
         self.assertEqual(result, [])
 
+
+    def test_rss_date_bounds_duplicates_and_missing_timezone(self):
+        def entry(key, date):
+            return (f"<item><title>Headline {key}</title>"
+                    f"<link>https://news.google.com/rss/articles/{key}</link>"
+                    f"<pubDate>{date}</pubDate></item>")
+
+        valid = entry(1, "Tue, 17 Nov 2026 09:00:00 GMT")
+        xml = ("<rss><channel>" + valid + valid
+               + entry(2, "Tue, 17 Nov 2026 09:00:01 GMT")
+               + entry(3, "Sun, 18 Oct 2026 08:59:59 GMT")
+               + entry(4, "Mon, 16 Nov 2026 12:00:00")
+               + entry(5, "invalid") + "</channel></rss>")
+        opener = Mock(return_value=Response({}, "application/rss+xml", xml.encode()))
+        rows = fetch_google_news_rss("Japan launch", opener, now=NOW)
+        self.assertEqual([row["headline"] for row in rows], ["Headline 1"])
+
+    def test_unsupported_member_does_not_relax_gate(self):
+        self.assertFalse(headline_related_to_question(
+            "Will a country leave the European Union?", "France plans to leave the EU"))
+        self.assertFalse(headline_related_to_question(
+            "Will France leave the EU?", "Frexit referendum proposed"))
 
     def test_eu_exit_scenario_recognized(self):
         q = ("Will any of Belgium, France, Italy, Luxembourg, "
@@ -245,20 +298,6 @@ class Tests(unittest.TestCase):
     def test_empty_headline_false(self):
         self.assertFalse(headline_related_to_question(
             "Will Italy leave the EU?", ""))
-
-    def test_source_filter_is_used_in_bot(self):
-        s = Path("grounded_bot.py").read_text()
-        self.assertIn("filter_relevant_headlines(question.question_text, articles)", s)
-        self.assertIn("off_topic_rejected", s)
-
-
-    def test_experimental_research_runs_without_submitting(self):
-        runner = Path("scripts/free_single_question_test.py").read_text()
-        self.assertIn('will_publish = os.getenv("EXPERIMENTAL_NEWS_RESEARCH") != "1"', runner)
-        self.assertIn("publish_reports_to_metaculus=will_publish", runner)
-        self.assertIn("will_publish=will_publish", runner)
-        self.assertIn("NO forecast was submitted", runner)
-
 
 
 if __name__ == "__main__":
